@@ -142,3 +142,10 @@ CREATE TABLE IF NOT EXISTS forwards (
 );
 
 CREATE INDEX IF NOT EXISTS idx_forwards_at ON forwards (at);
+
+-- The writing check's daily budget: model calls per UTC day. One row read per
+-- check instead of a count over the day's texts (migrations/0007).
+CREATE TABLE IF NOT EXISTS writing_meter (
+  day    TEXT PRIMARY KEY,     -- 'YYYY-MM-DD', UTC
+  calls  INTEGER NOT NULL
+);

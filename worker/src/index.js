@@ -49,6 +49,7 @@ import { clientNetwork, overLimit, readJson } from './http.js';
 import { handleAdmin } from './admin.js';
 import { SITE_HOST, handleShared, handleSite, isSiteHost } from './site.js';
 import { getXSpam } from './spamlist.js';
+import { cached } from './edgecache.js';
 import { forwardReports } from './forward.js';
 import { getAppeal, postAppeal } from './appeal.js';
 
@@ -152,7 +153,12 @@ const EXPORTS = {
   '/api/v1/export/linkedin-authors.json': { platform: 'linkedin', key: 'authors' },
 };
 
-async function getExport(env, { platform, key }) {
+/** Reads every channel on a platform, so it is served from the edge cache. */
+function getExport(env, ctx, spec) {
+  return cached(ctx, `export/${spec.platform}/v1`, () => buildExport(env, spec));
+}
+
+async function buildExport(env, { platform, key }) {
   const { results } = await env.DB.prepare(
     `SELECT id, platform, up, down, tallies, tally_ai, tally_total,
             writings, writing_ai, writing_total, review, updated
@@ -393,7 +399,12 @@ async function postWaitlist(request, env) {
 
 /* ------------------------------------------------------------------ stats */
 
-async function getStats(env, ctx) {
+/** Reads every entry, so it is served from the edge cache (src/edgecache.js). */
+function getStats(env, ctx) {
+  return cached(ctx, 'stats/v1', () => buildStats(env, ctx));
+}
+
+async function buildStats(env, ctx) {
   const [{ results }, x] = await Promise.all([
     env.DB.prepare(
       `SELECT kind, id, platform, up, down, tallies, writings, writing_ai, writing_total,
@@ -438,15 +449,28 @@ async function getTextBucket(env, prefix) {
   });
 }
 
+const utcDay = () => new Date().toISOString().slice(0, 10);
+
 /**
- * Model calls made in the last day. Every call inserts exactly one row and a
- * cache hit inserts none, so the table counts itself and needs no meter.
+ * Model calls made today (UTC). One row read. Counting the day's texts
+ * instead read one row per call already made, on every request, which turned
+ * a flood against a spent budget into a D1 bill.
  */
 async function writingSpentToday(env) {
-  const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM texts WHERE created > ?1`)
-    .bind(Date.now() - DAY_MS)
+  const row = await env.DB.prepare(`SELECT calls FROM writing_meter WHERE day = ?1`)
+    .bind(utcDay())
     .first();
-  return row?.n ?? 0;
+  return row?.calls ?? 0;
+}
+
+/** Count one model call against today's budget, answered or not. */
+function meterWritingCall(env) {
+  return env.DB.prepare(
+    `INSERT INTO writing_meter (day, calls) VALUES (?1, 1)
+     ON CONFLICT(day) DO UPDATE SET calls = calls + 1`
+  )
+    .bind(utcDay())
+    .run();
 }
 
 /**
@@ -488,6 +512,7 @@ async function postWriting(request, env) {
   }
 
   const answer = await askJev(text, env);
+  await meterWritingCall(env);
   // The check is the last tier, so no answer simply means undecided.
   if (!answer) return json({ error: 'no answer' }, 502);
 
@@ -543,7 +568,7 @@ export default {
       if (bucket) return getBucket(env, bucket[1]);
       const text = path.match(/^\/api\/v1\/text\/([0-9a-f]{1,8})$/);
       if (text) return getTextBucket(env, text[1]);
-      if (Object.hasOwn(EXPORTS, path)) return getExport(env, EXPORTS[path]);
+      if (Object.hasOwn(EXPORTS, path)) return getExport(env, ctx, EXPORTS[path]);
       if (path === '/api/v1/stats') return getStats(env, ctx);
       if (path === '/api/v1/x-spam.json') return getXSpam(env, ctx);
       if (path === '/api/v1/appeal') return getAppeal(request, env, ctx, url);
